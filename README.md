@@ -26,6 +26,11 @@ executions and transcripts in a native popup card.
     `zorad settings set`.
   - Live **Executions** and **Transcript** tabs showing recent commands, active
     agent step progress, and recent speech segments.
+  - Per-execution **Trace** button (`zorad jobs trace <id> --wait` in a new
+    Omarchy terminal) to watch live agent traces while running or jump straight
+    into the interactive Pi/Claude session once finished.
+  - Per-execution **Stop** button on active (`running` / `starting` / `queued`)
+    executions backed by `zorad jobs cancel <id>`.
   - **Restart Zora** action (`systemctl --user --no-block restart zora.service`).
 - **IPC / Keybinding support**: control the widget or Zora from Hyprland with
   `omarchy-shell laszukdawid.zora <action>`.
@@ -116,6 +121,8 @@ omarchy-shell laszukdawid.zora togglePause
 omarchy-shell laszukdawid.zora pauseHour
 omarchy-shell laszukdawid.zora toggleSpeak
 omarchy-shell laszukdawid.zora restart
+omarchy-shell laszukdawid.zora trace <job-id>
+omarchy-shell laszukdawid.zora cancel <job-id>
 omarchy-shell laszukdawid.zora status
 ```
 
