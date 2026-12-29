@@ -24,8 +24,16 @@ executions and transcripts in a native popup card.
   - Green/yellow **On / Paused** toggle pill and **Pause for 1 Hour** action.
   - **Speak Replies** toggle (`On` / `Off` / `Unavailable`) backed by
     `zorad settings set`.
-  - Live **Executions** and **Transcript** tabs showing recent commands, active
-    agent step progress, and recent speech segments.
+  - Live **Executions**, **Transcript** (with color-coded **Me** / **Them** /
+    **Mixed** speaker badges once calibrated), and **Voice** tabs.
+  - **Voice (Me vs Them) calibration & settings** right in the popup:
+    - Guided **Calibrate My Voice** / **Recalibrate** flow (auto-downloads the
+      local WeSpeaker ONNX model, pauses Zora while recording, displays a live
+      mic meter and speech progress bar, and auto-calibrates the match
+      threshold).
+    - **Only My Voice** toggle (`voice.commands`: `owner` vs `anyone`),
+      **Match Threshold** slider (`0.10`–`0.80`), **Block While Media Plays**
+      toggle, and two-step **Forget** action.
   - Per-execution **Trace** button (`zorad jobs trace <id> --wait` in a new
     Omarchy terminal) to watch live agent traces while running or jump straight
     into the interactive Pi/Claude session once finished (automatically shown
@@ -122,6 +130,11 @@ omarchy-shell laszukdawid.zora resume
 omarchy-shell laszukdawid.zora togglePause
 omarchy-shell laszukdawid.zora pauseHour
 omarchy-shell laszukdawid.zora toggleSpeak
+omarchy-shell laszukdawid.zora toggleOwnerOnly
+omarchy-shell laszukdawid.zora setVoiceThreshold 0.40
+omarchy-shell laszukdawid.zora calibrateVoice
+omarchy-shell laszukdawid.zora cancelCalibration
+omarchy-shell laszukdawid.zora forgetVoice
 omarchy-shell laszukdawid.zora restart
 omarchy-shell laszukdawid.zora trace <full-job-id>
 omarchy-shell laszukdawid.zora cancel <full-job-id>
