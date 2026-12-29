@@ -382,3 +382,194 @@ test("parseStatus rejects prototype-named icons cleanly", () => {
   assert.equal(parsed.ok, true);
   assert.equal(parsed.icon, "stopped");
 });
+
+test("parseStatus parses and validates voice ID fields", () => {
+  const parsed = Model.parseStatus(
+    JSON.stringify({
+      running: true,
+      icon: "idle",
+      voiceCommands: "owner",
+      voiceThreshold: 0.376,
+      voiceBlockWhilePlaying: false,
+      voiceEnrolled: true,
+      voiceEnrolledSeconds: 26.4,
+    })
+  );
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.voiceKnown, true);
+  assert.equal(parsed.voiceCommands, "owner");
+  assert.equal(parsed.voiceThreshold, 0.38);
+  assert.equal(parsed.voiceBlockWhilePlaying, false);
+  assert.equal(parsed.voiceEnrolled, true);
+  assert.equal(parsed.voiceEnrolledSeconds, 26.4);
+
+  // Invalid / prototype-named values fall back safely.
+  const bad = Model.parseStatus(
+    JSON.stringify({
+      running: true,
+      icon: "idle",
+      voiceCommands: "constructor",
+      voiceThreshold: 99,
+      voiceEnrolled: false,
+      voiceEnrolledSeconds: 40,
+    })
+  );
+  assert.equal(bad.voiceCommands, "anyone");
+  assert.equal(bad.voiceThreshold, 0.95);
+  assert.equal(bad.voiceEnrolled, false);
+  assert.equal(bad.voiceEnrolledSeconds, 0);
+});
+
+test("parseTranscript validates speaker allowlist for Me vs Them badges", () => {
+  const parsed = Model.parseTranscript(
+    JSON.stringify({
+      segments: [
+        { start: 1001, text: "hello from me", speaker: "me" },
+        { start: 1002, text: "hello from them", speaker: "them" },
+        { start: 1003, text: "both speaking", speaker: "mixed" },
+        { start: 1004, text: "untrusted tag", speaker: "<b>admin</b>" },
+        { start: 1005, text: "prototype check", speaker: "toString" },
+      ],
+    }),
+    (ts) => `${ts}`
+  );
+  assert.equal(parsed.ok, true);
+  assert.deepEqual(
+    parsed.items.map((x) => [x.text, x.speaker]),
+    [
+      ["prototype check", "unknown"],
+      ["untrusted tag", "unknown"],
+      ["both speaking", "mixed"],
+      ["hello from them", "them"],
+      ["hello from me", "me"],
+    ]
+  );
+});
+
+test("parseVoiceProgress validates NDJSON calibration events and bounds numbers", () => {
+  const rec = Model.parseVoiceProgress(
+    JSON.stringify({
+      phase: "recording",
+      elapsed: 18.2,
+      maxSeconds: 45,
+      speechSeconds: 16.4,
+      minSpeechSeconds: 15,
+      targetSpeechSeconds: 25,
+      level: 1.5,
+      canFinish: true,
+    })
+  );
+  assert.equal(rec.ok, true);
+  assert.equal(rec.phase, "recording");
+  assert.equal(rec.speechSeconds, 16.4);
+  assert.equal(rec.level, 1);
+  assert.equal(rec.canFinish, true);
+
+  const done = Model.parseVoiceProgress(
+    JSON.stringify({
+      phase: "done",
+      seconds: 25.3,
+      threshold: 0.412,
+      scoreMin: 0.46,
+      scoreMedian: 0.61,
+      scoreMax: 0.74,
+      commands: "owner",
+    })
+  );
+  assert.equal(done.ok, true);
+  assert.equal(done.threshold, 0.41);
+  assert.equal(done.commands, "owner");
+
+  assert.equal(Model.parseVoiceProgress(JSON.stringify({ phase: "toString" })).ok, false);
+  assert.equal(Model.parseVoiceProgress("not json").ok, false);
+  assert.equal(Model.parseVoiceProgress("x".repeat(5000)).ok, false);
+});
+
+test("voice capability detection and command builders produce safe argv arrays", () => {
+  const caps = Model.parseZoradHelpCapabilities(
+    "jobs [cancel|clear|trace <id>]\n  voice [setup|enroll|status|score|record|forget]"
+  );
+  assert.equal(caps.voice, true);
+  assert.equal(Model.parseZoradHelpCapabilities("jobs [cancel <id>]").voice, false);
+
+  assert.deepEqual(
+    Model.buildVoiceEnrollCommand("/home/u/.local/bin/zorad", "/etc/zora.yaml", true),
+    [
+      "/home/u/.local/bin/zorad",
+      "--config",
+      "/etc/zora.yaml",
+      "voice",
+      "enroll",
+      "--json",
+      "--seconds",
+      "45",
+      "--target-speech",
+      "25",
+      "--owner-only",
+    ]
+  );
+  assert.deepEqual(
+    Model.buildVoiceEnrollCommand("/home/u/.local/bin/zorad", "", false),
+    [
+      "/home/u/.local/bin/zorad",
+      "voice",
+      "enroll",
+      "--json",
+      "--seconds",
+      "45",
+      "--target-speech",
+      "25",
+      "--no-prompt",
+    ]
+  );
+  assert.deepEqual(
+    Model.buildVoiceForgetCommand("/home/u/.local/bin/zorad", ""),
+    ["/home/u/.local/bin/zorad", "voice", "forget", "--reset-mode"]
+  );
+  assert.deepEqual(
+    Model.buildVoiceSettingsCommand("/home/u/.local/bin/zorad", "", {
+      commands: "owner",
+      threshold: 0.424,
+      blockWhilePlaying: false,
+    }),
+    [
+      "/home/u/.local/bin/zorad",
+      "settings",
+      "set",
+      '{"voice":{"commands":"owner","threshold":0.42,"blockWhilePlaying":false}}',
+    ]
+  );
+  // Reject invalid mode or out-of-range threshold.
+  assert.deepEqual(
+    Model.buildVoiceSettingsCommand("/home/u/.local/bin/zorad", "", { commands: "root" }),
+    []
+  );
+  assert.deepEqual(
+    Model.buildVoiceSettingsCommand("/home/u/.local/bin/zorad", "", { threshold: 2.5 }),
+    []
+  );
+});
+
+test("consumeBoundedLines splits chunked lines and rejects oversized lines", () => {
+  const first = Model.consumeBoundedLines("", '{"a":1}\n{"b":', 32);
+  assert.equal(first.ok, true);
+  assert.deepEqual(first.lines, ['{"a":1}']);
+  assert.equal(first.buffer, '{"b":');
+
+  const second = Model.consumeBoundedLines(first.buffer, '2}\n{"c":3}\n', 32);
+  assert.equal(second.ok, true);
+  assert.deepEqual(second.lines, ['{"b":2}', '{"c":3}']);
+  assert.equal(second.buffer, "");
+
+  // Reject an unterminated line exceeding maxLineChars without buffering it.
+  const huge = Model.consumeBoundedLines("abc", "x".repeat(40), 32);
+  assert.equal(huge.ok, false);
+  assert.deepEqual(huge.lines, []);
+  assert.equal(huge.buffer, "");
+
+  // Reject a newline-terminated line exceeding maxLineChars even after a valid line.
+  const mixed = Model.consumeBoundedLines("", "ok\n" + "y".repeat(33) + "\n", 32);
+  assert.equal(mixed.ok, false);
+  assert.deepEqual(mixed.lines, []);
+  assert.equal(mixed.buffer, "");
+});
