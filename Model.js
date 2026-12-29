@@ -1,9 +1,39 @@
 var MAX_STATUS_BYTES = 65536
 var MAX_COMMANDS_BYTES = 524288
 var MAX_TRANSCRIPT_BYTES = 262144
+var MAX_HELP_BYTES = 65536
+var MAX_SETTINGS_BYTES = 65536
+var MAX_RESOLVE_BYTES = 8192
+var MAX_STDERR_CHARS = 1024
 var MAX_COMMANDS = 10
 var MAX_TRANSCRIPT = 15
 var MAX_TEXT_LEN = 240
+
+function appendBounded(current, chunk, maxChars) {
+  var base = String(current || "")
+  var piece = String(chunk || "")
+  var limit = maxChars > 0 ? maxChars : MAX_STATUS_BYTES
+  if (base.length + piece.length > limit) {
+    return { text: "", exceeded: true }
+  }
+  return { text: base + piece, exceeded: false }
+}
+
+function appendTruncated(current, chunk, maxChars) {
+  var base = String(current || "")
+  var limit = maxChars > 0 ? maxChars : MAX_STDERR_CHARS
+  if (base.length >= limit) return base
+  var piece = String(chunk || "")
+  if (piece.length === 0) return base
+  var remaining = limit - base.length
+  return base + (piece.length > remaining ? piece.slice(0, remaining) : piece)
+}
+
+function buildStatusReadCommand(statusPath) {
+  var path = String(statusPath === undefined || statusPath === null ? "" : statusPath).trim()
+  if (path.length === 0) return []
+  return ["head", "-c", String(MAX_STATUS_BYTES + 1), "--", path]
+}
 
 var ALLOWED_STATES = {
   idle: true,
@@ -63,7 +93,7 @@ function canInspectExecution(item, supportsTrace) {
 }
 
 function parseZoradHelpCapabilities(raw) {
-  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_STATUS_BYTES) {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_HELP_BYTES) {
     return { known: false, trace: false, queuedCancel: false }
   }
   var hasTrace = /\bjobs\b[^\n]*\btrace\b/.test(raw)
@@ -133,7 +163,7 @@ function parseStatus(raw) {
       return defaultStatus()
     }
     var rawIcon = String(data.icon || "stopped")
-    var icon = ALLOWED_STATES[rawIcon] ? rawIcon : "stopped"
+    var icon = ALLOWED_STATES[rawIcon] === true ? rawIcon : "stopped"
     var hasSpeak = typeof data.speakReplies === "boolean"
     return {
       ok: true,
@@ -175,7 +205,7 @@ function parseCommands(raw, formatTimeFn) {
           queuedCancel: data.capabilities.queuedCancel === true
         }
       : { known: false, trace: false, queuedCancel: false }
-    var activeIds = {}
+    var activeIds = Object.create(null)
     var activeCount = 0
     for (var j = 0; j < list.length; j++) {
       var row = list[j]
@@ -222,7 +252,7 @@ function reconcileStoppingJobs(stoppingJobs, activeIds, activeCancelId, pendingC
   for (var key in src) {
     if (!src[key]) continue
     var inFlight = key === activeCancelId || pending.indexOf(key) >= 0
-    if (inFlight || active[key] === true) {
+    if (inFlight || (Object.prototype.hasOwnProperty.call(active, key) && active[key] === true)) {
       next[key] = src[key]
     } else {
       changed = true
@@ -257,7 +287,7 @@ function parseTranscript(raw, formatTimeFn) {
 }
 
 function parseSettingsProblems(raw) {
-  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_STATUS_BYTES) {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_SETTINGS_BYTES) {
     return []
   }
   try {
@@ -322,6 +352,16 @@ function formatExecutionMeta(item, statusLabel) {
 
 if (typeof module !== "undefined") {
   module.exports = {
+    MAX_STATUS_BYTES: MAX_STATUS_BYTES,
+    MAX_COMMANDS_BYTES: MAX_COMMANDS_BYTES,
+    MAX_TRANSCRIPT_BYTES: MAX_TRANSCRIPT_BYTES,
+    MAX_HELP_BYTES: MAX_HELP_BYTES,
+    MAX_SETTINGS_BYTES: MAX_SETTINGS_BYTES,
+    MAX_RESOLVE_BYTES: MAX_RESOLVE_BYTES,
+    MAX_STDERR_CHARS: MAX_STDERR_CHARS,
+    appendBounded: appendBounded,
+    appendTruncated: appendTruncated,
+    buildStatusReadCommand: buildStatusReadCommand,
     ALLOWED_STATES: ALLOWED_STATES,
     ACTIVE_JOB_STATUSES: ACTIVE_JOB_STATUSES,
     validJobId: validJobId,
