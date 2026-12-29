@@ -123,8 +123,8 @@ omarchy-shell laszukdawid.zora togglePause
 omarchy-shell laszukdawid.zora pauseHour
 omarchy-shell laszukdawid.zora toggleSpeak
 omarchy-shell laszukdawid.zora restart
-omarchy-shell laszukdawid.zora trace <job-id>
-omarchy-shell laszukdawid.zora cancel <job-id>
+omarchy-shell laszukdawid.zora trace <full-job-id>
+omarchy-shell laszukdawid.zora cancel <full-job-id>
 omarchy-shell laszukdawid.zora status
 ```
 
