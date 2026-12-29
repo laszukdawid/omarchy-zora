@@ -350,3 +350,35 @@ test("parseCommands tracks activeIds beyond the 10-row view and reconcileStoppin
     "pending-id": 1000,
   });
 });
+
+test("appendBounded and appendTruncated enforce incremental stream caps", () => {
+  let step = Model.appendBounded("", "abc", 6);
+  assert.deepEqual(step, { text: "abc", exceeded: false });
+  step = Model.appendBounded(step.text, "def", 6);
+  assert.deepEqual(step, { text: "abcdef", exceeded: false });
+  assert.deepEqual(Model.appendBounded(step.text, "g", 6), { text: "", exceeded: true });
+
+  let err = "";
+  err = Model.appendTruncated(err, "hello ", 8);
+  err = Model.appendTruncated(err, "world!", 8);
+  err = Model.appendTruncated(err, "extra", 8);
+  assert.equal(err, "hello wo");
+});
+
+test("buildStatusReadCommand constructs bounded head argv and rejects empty paths", () => {
+  assert.deepEqual(Model.buildStatusReadCommand("/home/u/.local/state/zora/status.json"), [
+    "head",
+    "-c",
+    String(Model.MAX_STATUS_BYTES + 1),
+    "--",
+    "/home/u/.local/state/zora/status.json",
+  ]);
+  assert.deepEqual(Model.buildStatusReadCommand("   "), []);
+  assert.deepEqual(Model.buildStatusReadCommand(null), []);
+});
+
+test("parseStatus rejects prototype-named icons cleanly", () => {
+  const parsed = Model.parseStatus(JSON.stringify({ icon: "toString", running: true }));
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.icon, "stopped");
+});

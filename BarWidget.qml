@@ -34,7 +34,6 @@ BarWidget {
   property var stoppingJobs: ({})
   property var pendingCancels: []
   property string activeCancelId: ""
-  property bool cancelTimedOut: false
   property bool supportsTrace: false
   property bool supportsQueuedCancel: false
   readonly property bool traceAvailable: isPreview || supportsTrace
@@ -62,6 +61,15 @@ BarWidget {
   property bool probeRerunNeeded: false
   property int binGeneration: 0
   property int commandsGen: 0
+  property int transcriptGen: 0
+  property bool statusReadQueued: false
+  property bool statusMissingOrFailed: true
+
+  readonly property int statusReadTimeoutMs: 3000
+  readonly property int resolveTimeoutMs: 5000
+  readonly property int probeTimeoutMs: 5000
+  readonly property int historyTimeoutMs: 10000
+  readonly property int actionTimeoutMs: 10000
   readonly property bool hasStoppingJobs: Object.keys(stoppingJobs).length > 0
   readonly property string zoradBin: (resolvedZoradBin !== "" && resolvedForConfig === configuredZoradBin)
     ? resolvedZoradBin
@@ -90,6 +98,17 @@ BarWidget {
   Component.onCompleted: {
     syncExecutionsModel(root.recentResponses)
     resolveZorad()
+    if (!root.isPreview) readStatusFile()
+  }
+  onStatusPathChanged: {
+    if (root.isPreview) return
+    root.statusMissingOrFailed = true
+    if (statusReadProc.running) {
+      root.statusReadQueued = true
+      statusReadProc.abort("cancelled")
+    } else {
+      readStatusFile()
+    }
   }
   onConfiguredZoradBinChanged: {
     root.binGeneration++
@@ -118,7 +137,7 @@ BarWidget {
     root.resolveRerunNeeded = false
     // Preserve symlink traversal: keep absolute paths verbatim (no lexical `..` collapsing
     // across symlinks) and prepend `pwd -P` only for relative paths containing `/`.
-    resolveProc.command = [
+    resolveProc.start([
       "bash", "-c",
       'cwd=$(pwd -P); printf "%s\\n" "$cwd"; ' +
       'if [ -n "$1" ]; then ' +
@@ -136,8 +155,7 @@ BarWidget {
       'done',
       "resolve-zorad",
       root.activeResolveTarget
-    ]
-    resolveProc.running = true
+    ], root.resolveTimeoutMs)
   }
 
   function probeCapabilities() {
@@ -150,8 +168,7 @@ BarWidget {
     root.probeSeq++
     root.activeProbeSeq = root.probeSeq
     root.activeProbeBin = root.zoradBin
-    probeProc.command = [root.activeProbeBin, "--help"]
-    probeProc.running = true
+    probeProc.start([root.activeProbeBin, "--help"], root.probeTimeoutMs)
   }
 
   function formatTime(unixSeconds) {
@@ -165,9 +182,42 @@ BarWidget {
     return Model.buildZoradCommand(root.zoradBin, root.resolvedZoradConfig, args)
   }
 
+  function readStatusFile() {
+    if (root.isPreview) return
+    var cmd = Model.buildStatusReadCommand(root.statusPath)
+    if (cmd.length === 0) {
+      root.handleStatusLoadFailed("")
+      return
+    }
+    if (statusReadProc.running) {
+      root.statusReadQueued = true
+      return
+    }
+    statusReadProc.start(cmd, root.statusReadTimeoutMs)
+  }
+
+  function handleStatusLoadFailed(errorMessage) {
+    root.statusMissingOrFailed = true
+    root.zoraRunning = false
+    root.zoraPaused = false
+    root.zoraState = "stopped"
+    root.pauseEnabled = false
+    root.showPauseHour = false
+    root.speechKnown = false
+    root.activeStep = ""
+    root.stateLine = ""
+    root.statusTooltip = ""
+    if (errorMessage && errorMessage !== "") {
+      root.lastError = errorMessage
+    }
+    if (!retryTimer.running) retryTimer.start()
+  }
+
   function applyStatus(raw) {
     var parsed = Model.parseStatus(raw)
     if (!parsed.ok) return
+    var recovered = root.statusMissingOrFailed
+    root.statusMissingOrFailed = false
     root.zoraState = parsed.icon
     root.zoraRunning = parsed.running
     root.zoraPaused = parsed.paused
@@ -186,6 +236,11 @@ BarWidget {
     root.activeStep = parsed.activeStep
     root.lastError = ""
     retryTimer.stop()
+    if (recovered) {
+      // Re-arm watcher if the status directory was created after startup.
+      statusFile.watchChanges = false
+      statusFile.watchChanges = true
+    }
   }
 
   ListModel {
@@ -268,25 +323,22 @@ BarWidget {
   function refreshCommands() {
     if (!commandsProc.running) {
       root.commandsGen = root.binGeneration
-      commandsProc.command = zoradCmd(["commands", "--since", "24h", "--json"])
-      commandsProc.running = true
+      commandsProc.start(zoradCmd(["commands", "--since", "24h", "--json"]), root.historyTimeoutMs)
     }
   }
 
   function refreshHistory() {
     refreshCommands()
     if (root.popupOpen && !transcriptProc.running) {
-      transcriptProc.command = zoradCmd(["transcript", "--since", "1h", "--last", "15", "--json"])
-      transcriptProc.running = true
+      root.transcriptGen = root.binGeneration
+      transcriptProc.start(zoradCmd(["transcript", "--since", "1h", "--last", "15", "--json"]), root.historyTimeoutMs)
     }
   }
 
   function runZorad(args) {
     if (cmdProc.running) return false
     root.lastError = ""
-    cmdProc.command = zoradCmd(args)
-    cmdProc.running = true
-    return true
+    return cmdProc.start(zoradCmd(args), root.actionTimeoutMs)
   }
 
   function pauseListening() {
@@ -314,16 +366,19 @@ BarWidget {
     root.lastError = ""
     root.speakPending = true
     var next = !root.speakReplies
-    speakProc.command = zoradCmd(["settings", "set", JSON.stringify({ speakReplies: next })])
-    speakProc.running = true
-    return true
+    return speakProc.start(
+      zoradCmd(["settings", "set", JSON.stringify({ speakReplies: next })]),
+      root.actionTimeoutMs
+    )
   }
 
   function restartService() {
     if (restartProc.running) return false
     root.lastError = ""
-    restartProc.running = true
-    return true
+    return restartProc.start(
+      ["systemctl", "--user", "--no-block", "restart", "zora.service"],
+      root.actionTimeoutMs
+    )
   }
 
   function setJobStopping(jobId, stopping) {
@@ -368,12 +423,7 @@ BarWidget {
       return
     }
     root.activeCancelId = nextId
-    root.cancelTimedOut = false
-    cancelProc.errText = ""
-    cancelProc.command = cmd
-    cancelProc.running = true
-    cancelKillTimer.stop()
-    cancelTimeoutTimer.restart()
+    cancelProc.start(cmd, root.actionTimeoutMs)
   }
 
   function enqueueCancel(id) {
@@ -511,42 +561,12 @@ BarWidget {
     onTriggered: root.expireUnconfirmedStops()
   }
 
-  // Bound a hung `zorad jobs cancel` subprocess (explicitly restarted per subprocess) so
-  // consecutive cancels each get a full budget and hung wrappers escalate to SIGKILL.
+  // Coalesce bursty file notifications before reading status.json.
   Timer {
-    id: cancelTimeoutTimer
-    interval: 10000
+    id: statusDebounce
+    interval: 50
     repeat: false
-    running: false
-    onTriggered: {
-      var timedOutId = root.activeCancelId
-      root.activeCancelId = ""
-      root.cancelTimedOut = true
-      cancelProc.errText = ""
-      if (timedOutId !== "") root.setJobStopping(timedOutId, false)
-      root.lastError = strings.t("error.cancelTimeout")
-      if (cancelProc.running) {
-        cancelProc.signal(15)
-        cancelKillTimer.restart()
-      } else {
-        root.cancelTimedOut = false
-        root.pumpCancelQueue()
-      }
-    }
-  }
-
-  // Force-kill a cancel subprocess that ignored SIGTERM so the cancel queue never stalls.
-  Timer {
-    id: cancelKillTimer
-    interval: 2000
-    repeat: false
-    running: false
-    onTriggered: {
-      if (cancelProc.running) {
-        cancelProc.signal(9)
-        cancelProc.running = false
-      }
-    }
+    onTriggered: root.readStatusFile()
   }
 
   // Bounded retry if the status file or its parent directory didn't exist at startup.
@@ -554,36 +574,52 @@ BarWidget {
     id: retryTimer
     interval: 10000
     repeat: true
-    onTriggered: statusFile.reload()
+    onTriggered: if (!root.isPreview) root.readStatusFile()
   }
 
+  // Watch status.json for change notifications without preloading or buffering the full file.
   FileView {
     id: statusFile
     path: root.statusPath
     watchChanges: true
-    onLoaded: root.applyStatus(text())
-    onFileChanged: reload()
-    onLoadFailed: {
-      root.zoraRunning = false
-      root.zoraPaused = false
-      root.zoraState = "stopped"
-      root.pauseEnabled = false
-      root.showPauseHour = false
-      root.speechKnown = false
-      root.activeStep = ""
-      root.stateLine = ""
-      root.statusTooltip = ""
-      if (!retryTimer.running) retryTimer.start()
+    preload: false
+    printErrors: false
+    onFileChanged: if (!root.isPreview) statusDebounce.restart()
+  }
+
+  BoundedProcess {
+    id: statusReadProc
+    maxStdoutChars: Model.MAX_STATUS_BYTES
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    timeoutMs: root.statusReadTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      var queued = root.statusReadQueued
+      root.statusReadQueued = false
+      if (ok) {
+        root.applyStatus(out)
+      } else if (failureReason === "tooLarge") {
+        root.handleStatusLoadFailed(strings.t("error.statusTooLarge"))
+      } else if (failureReason === "timeout") {
+        root.handleStatusLoadFailed(strings.t("error.statusTimeout"))
+      } else if (failureReason === "startFailed") {
+        root.handleStatusLoadFailed(strings.t("error.statusReadFailed"))
+      } else if (failureReason === "") {
+        root.handleStatusLoadFailed("")
+      }
+      if (queued && (ok || failureReason === "cancelled")) {
+        root.readStatusFile()
+      }
     }
   }
 
-  Process {
+  BoundedProcess {
     id: resolveProc
-    running: false
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var lines = String(text || "").trim().split("\n")
+    maxStdoutChars: Model.MAX_RESOLVE_BYTES
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    timeoutMs: root.resolveTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      if (ok) {
+        var lines = String(out || "").trim().split("\n")
         if (lines.length > 0 && lines[0].trim().length > 0) {
           root.shellCwd = lines[0].trim()
         }
@@ -596,146 +632,160 @@ BarWidget {
         }
         if (!stale) root.probeCapabilities()
       }
-    }
-    onRunningChanged: {
-      if (!running && (root.resolveRerunNeeded || root.activeResolveTarget !== root.configuredZoradBin)) {
+      if (root.resolveRerunNeeded || root.activeResolveTarget !== root.configuredZoradBin) {
         root.resolveZorad()
       }
     }
   }
 
-  Process {
+  BoundedProcess {
     id: probeProc
-    running: false
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        if (root.activeProbeSeq !== root.probeSeq || root.activeProbeBin !== root.zoradBin) return
-        var caps = Model.parseZoradHelpCapabilities(text)
+    maxStdoutChars: Model.MAX_HELP_BYTES
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    timeoutMs: root.probeTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      if (failureReason === "" && out !== "" &&
+          root.activeProbeSeq === root.probeSeq && root.activeProbeBin === root.zoradBin) {
+        var caps = Model.parseZoradHelpCapabilities(out)
         if (caps.known) {
           root.supportsTrace = caps.trace
           root.supportsQueuedCancel = caps.queuedCancel
         }
       }
-    }
-    onRunningChanged: {
-      if (!running && !root.isPreview && root.zoradBin !== "" &&
+      if (!root.isPreview && root.zoradBin !== "" &&
           (root.probeRerunNeeded || root.activeProbeSeq !== root.probeSeq || root.activeProbeBin !== root.zoradBin)) {
         root.probeCapabilities()
       }
     }
   }
 
-  Process {
+  BoundedProcess {
     id: cmdProc
-    running: false
-    onExited: function(code) {
-      if (code !== 0) root.lastError = strings.t("error.command").arg(code)
+    maxStdoutChars: 1024
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    abortOnStdoutOverflow: false
+    timeoutMs: root.actionTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      if (ok) return
+      if (failureReason === "timeout") {
+        root.lastError = strings.t("error.commandTimeout")
+      } else if (failureReason === "startFailed") {
+        root.lastError = strings.t("error.commandStart")
+      } else {
+        root.lastError = strings.t("error.command").arg(exitCode)
+      }
     }
   }
 
-  Process {
+  BoundedProcess {
     id: speakProc
-    running: false
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var problems = Model.parseSettingsProblems(text)
+    maxStdoutChars: Model.MAX_SETTINGS_BYTES
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    timeoutMs: root.actionTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      if (ok) {
+        var problems = Model.parseSettingsProblems(out)
         if (problems.length > 0) {
           root.speakPending = false
           root.lastError = strings.t("error.notApplied").arg(problems.join("; "))
         }
+        return
       }
-    }
-    onExited: function(code) {
-      if (code !== 0) {
-        root.speakPending = false
-        root.lastError = strings.t("error.command").arg(code)
+      root.speakPending = false
+      if (failureReason === "timeout") {
+        root.lastError = strings.t("error.commandTimeout")
+      } else if (failureReason === "tooLarge") {
+        root.lastError = strings.t("error.commandTooLarge")
+      } else if (failureReason === "startFailed") {
+        root.lastError = strings.t("error.commandStart")
+      } else {
+        root.lastError = strings.t("error.command").arg(exitCode)
       }
     }
   }
 
-  Process {
+  BoundedProcess {
     id: restartProc
-    running: false
-    command: ["systemctl", "--user", "--no-block", "restart", "zora.service"]
-    onExited: function(code) {
-      if (code !== 0) root.lastError = strings.t("error.command").arg(code)
+    maxStdoutChars: 1024
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    abortOnStdoutOverflow: false
+    timeoutMs: root.actionTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      if (ok) return
+      if (failureReason === "timeout") {
+        root.lastError = strings.t("error.commandTimeout")
+      } else if (failureReason === "startFailed") {
+        root.lastError = strings.t("error.commandStart")
+      } else {
+        root.lastError = strings.t("error.command").arg(exitCode)
+      }
     }
   }
 
-  Process {
+  BoundedProcess {
     id: cancelProc
-    running: false
-    property string errText: ""
-    stderr: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: cancelProc.errText = String(text || "").trim()
-    }
-    onExited: function(code) {
-      cancelTimeoutTimer.stop()
-      cancelKillTimer.stop()
-      var wasTimedOut = root.cancelTimedOut
-      root.cancelTimedOut = false
+    maxStdoutChars: 1024
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    abortOnStdoutOverflow: false
+    timeoutMs: root.actionTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
       var id = root.activeCancelId
       root.activeCancelId = ""
-      var msg = cancelProc.errText
-      cancelProc.errText = ""
-      if (!wasTimedOut) {
-        if (code !== 0) {
-          if (id !== "") root.setJobStopping(id, false)
-          root.lastError = msg !== ""
-            ? strings.t("error.cancel").arg(Model.clampString(msg, 140))
-            : strings.t("error.command").arg(code)
-        } else {
-          // Start the 15s confirmation window from CLI acceptance, not from enqueue time.
-          if (id !== "") root.setJobStopping(id, true)
-          if (!root.isPreview) {
-            root.popupOpen ? root.refreshHistory() : root.refreshCommands()
-            quickRefreshTimer.restart()
-          }
+      if (failureReason === "timeout") {
+        if (id !== "") root.setJobStopping(id, false)
+        root.lastError = strings.t("error.cancelTimeout")
+      } else if (failureReason === "startFailed") {
+        if (id !== "") root.setJobStopping(id, false)
+        root.lastError = strings.t("error.cancelStart")
+      } else if (!ok) {
+        if (id !== "") root.setJobStopping(id, false)
+        var msg = String(err || "").trim()
+        root.lastError = msg !== ""
+          ? strings.t("error.cancel").arg(Model.clampString(msg, 140))
+          : strings.t("error.command").arg(exitCode)
+      } else {
+        // Start the 15s confirmation window from CLI acceptance, not from enqueue time.
+        if (id !== "") root.setJobStopping(id, true)
+        if (!root.isPreview) {
+          root.popupOpen ? root.refreshHistory() : root.refreshCommands()
+          quickRefreshTimer.restart()
         }
       }
       root.pumpCancelQueue()
     }
-    onRunningChanged: {
-      if (!running) {
-        cancelTimeoutTimer.stop()
-        cancelKillTimer.stop()
-        if (root.cancelTimedOut) {
-          root.cancelTimedOut = false
-        } else if (root.activeCancelId !== "") {
-          // If the binary is missing or not executable, Process flips running=false
-          // without emitting exited; clear the stuck stopping state and drain the queue.
-          var failedId = root.activeCancelId
-          root.activeCancelId = ""
-          cancelProc.errText = ""
-          root.setJobStopping(failedId, false)
-          root.lastError = strings.t("error.cancelStart")
-        }
-        root.pumpCancelQueue()
-      }
-    }
   }
 
-  Process {
+  BoundedProcess {
     id: commandsProc
-    running: false
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        if (root.commandsGen !== root.binGeneration) return
-        root.applyCommands(text)
+    maxStdoutChars: Model.MAX_COMMANDS_BYTES
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    timeoutMs: root.historyTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      if (root.commandsGen !== root.binGeneration) return
+      if (ok) {
+        root.applyCommands(out)
+      } else if (failureReason === "timeout") {
+        root.lastError = strings.t("error.historyTimeout")
+      } else if (failureReason === "tooLarge") {
+        root.lastError = strings.t("error.historyTooLarge")
       }
     }
   }
 
-  Process {
+  BoundedProcess {
     id: transcriptProc
-    running: false
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: root.applyTranscript(text)
+    maxStdoutChars: Model.MAX_TRANSCRIPT_BYTES
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    timeoutMs: root.historyTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      if (root.transcriptGen !== root.binGeneration) return
+      if (ok) {
+        root.applyTranscript(out)
+      } else if (failureReason === "timeout") {
+        root.lastError = strings.t("error.historyTimeout")
+      } else if (failureReason === "tooLarge") {
+        root.lastError = strings.t("error.historyTooLarge")
+      }
     }
   }
 
